@@ -557,6 +557,10 @@ function formatSlots(slots) {
     return parts.join('\n');
 }
 
+function hasPublishedSlots(day) {
+    return Boolean(day && Array.isArray(day.slots) && day.slots.length > 0);
+}
+
 function formatDayBlock(title, day) {
     if (!day) return `*${title}:*\nДані відсутні.`;
 
@@ -669,8 +673,12 @@ async function getYasnoSchedule() {
             `📅 *Графік відключень YASNO*\n` +
             `📍 *Адреса:* ${YASNO_ADDRESS_LABEL}\n` +
             `🔢 *Група:* ${group}\n\n` +
-            `${formatDayBlock('Сьогодні', groupData.today)}\n\n` +
-            `${formatDayBlock('Завтра', groupData.tomorrow)}`;
+            `${formatDayBlock('Сьогодні', groupData.today)}`;
+
+        // «Завтра» показуємо лише коли є опубліковані слоти (інакше — «Немає опублікованих слотів.»)
+        if (hasPublishedSlots(groupData.tomorrow)) {
+            text += `\n\n${formatDayBlock('Завтра', groupData.tomorrow)}`;
+        }
 
         if (updatedOn) {
             text += `\n\n🕒 Оновлено: ${formatUpdatedOn(updatedOn)}`;
