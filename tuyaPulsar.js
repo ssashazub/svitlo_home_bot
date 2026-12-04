@@ -9,7 +9,8 @@ const REGION_URL = {
 };
 
 const PING_INTERVAL_MS = 30 * 1000;
-const PONG_TIMEOUT_MS = 90 * 1000;
+// Якщо Tuya інколи не шле WS-pong, занадто короткий timeout → шторм reconnect і втрата online
+const PONG_TIMEOUT_MS = 3 * 60 * 1000;
 
 function md5Hex(value) {
     return crypto.createHash('md5').update(value).digest('hex');
@@ -120,8 +121,6 @@ function startTuyaPulsar(options) {
     let connId = 0;
     let lastPongAt = 0;
     let lastKind = null;
-    let lastNotifyAt = 0;
-    const DEDUP_MS = 15 * 1000;
 
     function clearKeepAlive() {
         if (keepAliveTimer) clearInterval(keepAliveTimer);
@@ -223,29 +222,32 @@ function startTuyaPulsar(options) {
         }
 
         const event = normalizeEvent(decrypted);
-        ack(messageId);
 
         if (!event) {
             const bizCode = decrypted && (decrypted.bizCode || decrypted.bizcode || decrypted.eventType);
             if (bizCode) {
                 logger('INFO', `Tuya Pulsar: ігнор bizCode=${bizCode}`);
             }
+            ack(messageId);
             return;
         }
         if (event.devId && event.devId !== deviceId) {
             logger('INFO', `Tuya Pulsar: інший пристрій ${event.devId}`);
+            ack(messageId);
             return;
         }
 
-        const now = Date.now();
-        if (event.kind === lastKind && now - lastNotifyAt < DEDUP_MS) {
-            logger('INFO', `Tuya Pulsar: пропуск дубля ${event.kind}`);
+        // online→online / offline→offline не пушимо (Tuya часто шле повторний online після reconnect)
+        if (event.kind === lastKind) {
+            logger('INFO', `Tuya Pulsar: пропуск того самого ${event.kind}`);
+            ack(messageId);
             return;
         }
 
         lastKind = event.kind;
-        lastNotifyAt = now;
+        // Ack після обробки: якщо Telegram/хендлер впаде — Tuya ще раз віддасть подію
         await onDevicePower(event);
+        ack(messageId);
     }
 
     function connect() {

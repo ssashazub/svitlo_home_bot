@@ -36,6 +36,18 @@ const DEVICE_ID = process.env.TUYA_DEVICE_ID || 'bff0b6603044b5be61heq2';
 const REGION = process.env.TUYA_REGION || 'eu';
 const TUYA_PULSAR_ENABLED = String(process.env.TUYA_PULSAR_ENABLED || 'true').toLowerCase() !== 'false';
 const TUYA_PULSAR_ENV = (process.env.TUYA_PULSAR_ENV || 'prod').toLowerCase();
+// REST-backup ВИМКНЕНИЙ за замовчуванням (береже квоту API). Увімкнути: TUYA_LIGHT_POLL_ENABLED=true
+const TUYA_LIGHT_POLL_MS = Math.max(
+    30 * 1000,
+    Number(process.env.TUYA_LIGHT_POLL_MS || 90 * 1000) || 90 * 1000
+);
+const TUYA_LIGHT_POLL_ENABLED = String(process.env.TUYA_LIGHT_POLL_ENABLED || 'false').toLowerCase() === 'true';
+// Анти-перепади: пуш лише якщо стан тримається N мс (за замовч. 60с).
+// Коротші скачки (як 8:19 on→off в ту ж хвилину) скасовуються без Telegram.
+const TUYA_LIGHT_STABLE_MS = Math.max(
+    15 * 1000,
+    Number(process.env.TUYA_LIGHT_STABLE_MS || 60 * 1000) || 60 * 1000
+);
 
 // Адреса для графіка YASNO (Київ, вул. Анни Ахматової, 13Д)
 const YASNO_REGION_ID = 25;
@@ -775,6 +787,13 @@ async function replyLightStatus(ctx) {
     return ctx.reply('🔴 Світла немає!');
 }
 
+function isRetryableTelegramError(err) {
+    const msg = String((err && err.message) || err || '');
+    // Типовий збій Render→Telegram: "request to https://api.telegram.org/... failed, reason: " (порожній reason)
+    if (/request to https?:\/\/api\.telegram\.org\/.+\sfailed/i.test(msg)) return true;
+    return /\b(502|503|504|ECONNRESET|ETIMEDOUT|ESOCKETTIMEDOUT|EAI_AGAIN|ENOTFOUND|socket hang up|network|fetch failed|getaddrinfo)\b/i.test(msg);
+}
+
 async function sendTelegramWithRetry(userId, text, label, attempts = 3) {
     let lastError = null;
     for (let i = 1; i <= attempts; i++) {
@@ -784,8 +803,7 @@ async function sendTelegramWithRetry(userId, text, label, attempts = 3) {
         } catch (err) {
             lastError = err;
             const msg = String(err.message || err);
-            const retryable = /\b(502|503|504|ECONNRESET|ETIMEDOUT|socket hang up)\b/i.test(msg);
-            if (!retryable || i === attempts) break;
+            if (!isRetryableTelegramError(err) || i === attempts) break;
             const waitMs = 500 * i;
             console.warn(`${label}: ${msg} — повтор ${i}/${attempts} через ${waitMs}мс`);
             await new Promise((r) => setTimeout(r, waitMs));
@@ -819,33 +837,154 @@ async function notifyLightPowerChange(kind) {
     }
 }
 
-function startTuyaPowerWatcher() {
-    if (!TUYA_PULSAR_ENABLED) {
-        console.log('Tuya Pulsar вимкнено (TUYA_PULSAR_ENABLED=false)');
+// Спільний стан для Pulsar + REST-backup + захист від коротких перепадів
+let lastLightOnline = null; // null | true | false — останній підтверджений (пушений) стан
+let pendingLightOnline = null; // null | true | false
+let pendingLightTimer = null;
+let lightStateQueue = Promise.resolve();
+
+function clearPendingLightChange(reason) {
+    if (pendingLightTimer) {
+        clearTimeout(pendingLightTimer);
+        pendingLightTimer = null;
+    }
+    if (pendingLightOnline !== null && reason) {
+        console.log(
+            `Світло: скасовано pending → ${pendingLightOnline ? 'online' : 'offline'} (${reason})`
+        );
+    }
+    pendingLightOnline = null;
+}
+
+function commitLightOnline(nextOnline, source) {
+    lastLightOnline = nextOnline;
+    pendingLightOnline = null;
+    pendingLightTimer = null;
+    const kind = nextOnline ? 'online' : 'offline';
+    console.log(
+        `Світло: підтверджено → ${kind} (${source}, stable ${Math.round(TUYA_LIGHT_STABLE_MS / 1000)}с)`
+    );
+    lightStateQueue = lightStateQueue
+        .then(async () => {
+            await notifyLightPowerChange(kind);
+        })
+        .catch((error) => {
+            console.error(`Світло: помилка пушу (${source}):`, error.message || error);
+        });
+    return lightStateQueue;
+}
+
+function reportLightOnline(online, source) {
+    const nextOnline = Boolean(online);
+
+    if (lastLightOnline === null) {
+        clearPendingLightChange();
+        lastLightOnline = nextOnline;
+        console.log(`Світло: baseline ${nextOnline ? 'online' : 'offline'} (${source})`);
+        return lightStateQueue;
+    }
+
+    // Той самий статус (online→online / offline→offline) — без пушу
+    if (nextOnline === lastLightOnline) {
+        if (pendingLightOnline !== null) {
+            clearPendingLightChange(
+                `перепад, знову ${nextOnline ? 'online' : 'offline'} від ${source}`
+            );
+        } else {
+            console.log(
+                `Світло: без змін (${nextOnline ? 'online' : 'offline'}, ${source}) — пропуск`
+            );
+        }
+        return lightStateQueue;
+    }
+
+    // Вже чекаємо цей стан — не рестартуємо таймер на дублях Pulsar
+    if (pendingLightOnline === nextOnline && pendingLightTimer) {
+        return lightStateQueue;
+    }
+
+    clearPendingLightChange();
+    pendingLightOnline = nextOnline;
+    const kind = nextOnline ? 'online' : 'offline';
+    console.log(
+        `Світло: кандидат → ${kind} (${source}), чекаю ${Math.round(TUYA_LIGHT_STABLE_MS / 1000)}с`
+    );
+    pendingLightTimer = setTimeout(() => {
+        if (pendingLightOnline !== nextOnline) return;
+        if (lastLightOnline === nextOnline) {
+            clearPendingLightChange();
+            return;
+        }
+        commitLightOnline(nextOnline, source);
+    }, TUYA_LIGHT_STABLE_MS);
+
+    return lightStateQueue;
+}
+
+async function pollLightStatusOnce() {
+    const power = await getSmartLifeStatus();
+    if (power.error || power.online === null) {
+        console.warn(`Світло poll: ${power.error || 'немає статусу'}`);
+        return;
+    }
+    await reportLightOnline(power.online, 'rest-poll');
+}
+
+function startLightStatusBackupPoll() {
+    if (!TUYA_LIGHT_POLL_ENABLED) {
+        console.log('Tuya light poll вимкнено (TUYA_LIGHT_POLL_ENABLED=false)');
         return;
     }
     if (!TUYA_CLIENT_ID || !TUYA_SECRET) {
-        console.warn('Tuya Pulsar: немає TUYA_CLIENT_ID / TUYA_SECRET — авто-сповіщення світла вимкнені');
+        console.warn('Tuya light poll: немає TUYA_CLIENT_ID / TUYA_SECRET');
         return;
     }
 
-    startTuyaPulsar({
-        accessId: TUYA_CLIENT_ID,
-        accessKey: TUYA_SECRET,
-        region: REGION,
-        env: TUYA_PULSAR_ENV,
-        deviceId: DEVICE_ID,
-        logger: (level, ...args) => {
-            const line = args.map((a) => (typeof a === 'string' ? a : JSON.stringify(a))).join(' ');
-            if (level === 'ERROR') console.error(line);
-            else if (level === 'WARN') console.warn(line);
-            else console.log(line);
-        },
-        onDevicePower: async (event) => {
-            console.log(`Tuya Pulsar: ${event.kind} для ${event.devId || DEVICE_ID}`);
-            await notifyLightPowerChange(event.kind);
-        }
+    console.log(`Tuya light poll: кожні ${Math.round(TUYA_LIGHT_POLL_MS / 1000)}с (backup для Pulsar)`);
+    // Перший замір одразу — baseline без пушу, далі ловимо зміни
+    pollLightStatusOnce().catch((error) => {
+        console.error('Світло poll (старт):', error.message || error);
     });
+    setInterval(() => {
+        pollLightStatusOnce().catch((error) => {
+            console.error('Світло poll:', error.message || error);
+        });
+    }, TUYA_LIGHT_POLL_MS);
+}
+
+function startTuyaPowerWatcher() {
+    if (!TUYA_CLIENT_ID || !TUYA_SECRET) {
+        console.warn('Tuya: немає TUYA_CLIENT_ID / TUYA_SECRET — авто-сповіщення світла вимкнені');
+        return;
+    }
+
+    console.log(`Світло: анти-перепади ${Math.round(TUYA_LIGHT_STABLE_MS / 1000)}с (TUYA_LIGHT_STABLE_MS)`);
+
+    if (TUYA_PULSAR_ENABLED) {
+        startTuyaPulsar({
+            accessId: TUYA_CLIENT_ID,
+            accessKey: TUYA_SECRET,
+            region: REGION,
+            env: TUYA_PULSAR_ENV,
+            deviceId: DEVICE_ID,
+            logger: (level, ...args) => {
+                const line = args.map((a) => (typeof a === 'string' ? a : JSON.stringify(a))).join(' ');
+                if (level === 'ERROR') console.error(line);
+                else if (level === 'WARN') console.warn(line);
+                else console.log(line);
+            },
+            onDevicePower: async (event) => {
+                console.log(`Tuya Pulsar: ${event.kind} для ${event.devId || DEVICE_ID}`);
+                // Через спільний debounce — інакше короткі on/off сиплють дублями
+                await reportLightOnline(event.kind === 'online', 'pulsar');
+            }
+        });
+    } else {
+        console.log('Tuya Pulsar вимкнено (TUYA_PULSAR_ENABLED=false)');
+    }
+
+    // Опційний REST-backup — лише якщо явно увімкнено (витрачає квоту API)
+    startLightStatusBackupPoll();
 }
 
 async function replyYasnoSchedule(ctx) {
